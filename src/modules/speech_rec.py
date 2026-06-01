@@ -75,9 +75,14 @@ def speech_recognition_task():
         print(f"语音识别服务出错：{e}")
 
 
-def speech_hotkey_listener():
+def speech_hotkey_listener(stop_event=None):
     keyboard.add_hotkey('ctrl+t', speech_recognition_task)
-    keyboard.wait()
+    if stop_event is None:
+        keyboard.wait()
+    else:
+        while not stop_event.is_set():
+            time.sleep(0.1)
+        keyboard.unhook_all_hotkeys()
 
 
 if __name__ == '__main__':

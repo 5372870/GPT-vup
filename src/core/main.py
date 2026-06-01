@@ -40,6 +40,8 @@ class UserProducer:
 
     def __init__(self):
         self.run_funcs = []
+        self._stop_event = threading.Event()
+        self._threads = []
 
     def send_user_event_2_queue(self, task):
         if user_queue.event_queue.empty():
@@ -59,21 +61,35 @@ class UserProducer:
         )
         return schedule
 
+    def stop(self):
+        self._stop_event.set()
+        for thread in self._threads:
+            if thread.is_alive():
+                thread.join(timeout=1.0)
+
     def run(self):
+        speech_thread = None
+        
         if config.schedule_plugin:
             schedule_obj = self.create_schedule()
             self.run_funcs.append(schedule_obj.run_pending)
+        
         if config.speech_plugin:
             try:
                 from src.modules.speech_rec import speech_hotkey_listener
             except ImportError:
                 raise 'Please run pip install pyaudio speech_recognition keyboard'
-            # self.run_funcs.append(speech_hotkey_listener)
-            speech_hotkey_listener()
+            speech_thread = threading.Thread(target=speech_hotkey_listener, args=(self._stop_event,))
+            speech_thread.daemon = True
+            speech_thread.start()
+            self._threads.append(speech_thread)
+        
         if self.run_funcs:
             self.run_funcs.append(lambda: time.sleep(2))
-            while True:
+            while not self._stop_event.is_set():
                 for run_fun in self.run_funcs:
+                    if self._stop_event.is_set():
+                        break
                     run_fun()
 
 
