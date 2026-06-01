@@ -25,6 +25,17 @@ from bilibili_api import sync
 logger = worker_logger
 
 
+class ManagedThread(threading.Thread):
+
+    def __init__(self, *args, stop_callback=None, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._stop_callback = stop_callback
+
+    def stop(self):
+        if callable(self._stop_callback):
+            self._stop_callback()
+
+
 # Define the producer function
 def bl_producer():
     r = BlLiveRoom()
@@ -38,59 +49,69 @@ def dy_producer():
 
 class UserProducer:
 
-    def __init__(self):
+    def __init__(self, stop_event=None, poll_interval=2):
         self.run_funcs = []
-        self._stop_event = threading.Event()
-        self._threads = []
+        self.child_threads = []
+        self.stop_event = stop_event or threading.Event()
+        self.poll_interval = poll_interval
+
+    def stop(self):
+        self.stop_event.set()
 
     def send_user_event_2_queue(self, task):
         if user_queue.event_queue.empty():
             ue = UserEvent(*task)
             ue.is_high_priority = True
-            # ue.action = live2D_actions.index('Anim Shake')
             user_queue.send(ue)
 
     def create_schedule(self):
-        # 延时启动
-        time.sleep(30)
-        # 清空任务
+        if self.stop_event.wait(30):
+            return None
         schedule.clear()
-        # 创建一个按5分钟间隔执行任务
         schedule.every(5).minutes.do(
             self.send_user_event_2_queue, get_schedule_task()
         )
         return schedule
 
-    def stop(self):
-        self._stop_event.set()
-        for thread in self._threads:
-            if thread.is_alive():
-                thread.join(timeout=1.0)
+    def start_speech_listener(self):
+        try:
+            from src.modules.speech_rec import speech_hotkey_listener
+        except ImportError:
+            raise 'Please run pip install pyaudio speech_recognition keyboard'
+
+        speech_thread = threading.Thread(
+            target=speech_hotkey_listener,
+            args=(self.stop_event,),
+            name='speech_hotkey_listener'
+        )
+        speech_thread.start()
+        self.child_threads.append(speech_thread)
+
+    def join_children(self):
+        for child_thread in self.child_threads:
+            child_thread.join()
 
     def run(self):
-        speech_thread = None
-        
-        if config.schedule_plugin:
-            schedule_obj = self.create_schedule()
-            self.run_funcs.append(schedule_obj.run_pending)
-        
-        if config.speech_plugin:
-            try:
-                from src.modules.speech_rec import speech_hotkey_listener
-            except ImportError:
-                raise 'Please run pip install pyaudio speech_recognition keyboard'
-            speech_thread = threading.Thread(target=speech_hotkey_listener, args=(self._stop_event,))
-            speech_thread.daemon = True
-            speech_thread.start()
-            self._threads.append(speech_thread)
-        
-        if self.run_funcs:
-            self.run_funcs.append(lambda: time.sleep(2))
-            while not self._stop_event.is_set():
+        try:
+            if config.speech_plugin:
+                self.start_speech_listener()
+            if config.schedule_plugin:
+                schedule_obj = self.create_schedule()
+                if schedule_obj:
+                    self.run_funcs.append(schedule_obj.run_pending)
+            if not self.run_funcs and not self.child_threads:
+                return
+            while not self.stop_event.is_set():
                 for run_fun in self.run_funcs:
-                    if self._stop_event.is_set():
-                        break
                     run_fun()
+                    if self.stop_event.is_set():
+                        break
+                self.stop_event.wait(self.poll_interval)
+        finally:
+            self.stop_event.set()
+            if config.schedule_plugin:
+                schedule.clear()
+            self.join_children()
 
 
 # Define the consumer function
@@ -99,7 +120,6 @@ def consumer():
         t0 = time.time()
         event = user_queue.recv()
         if not event:
-            # Both queues are empty, wait for new items to be added
             time.sleep(1)
             logger.debug('consumer waiting')
             continue
@@ -110,28 +130,31 @@ def consumer():
             logger.debug(f'worker耗时:{time.time() - t0}')
         except Exception as e:
             raise e
-            # logger.error(e)
-        # time.sleep(20)
 
 
 def start_thread(worker_name):
     worker_map = {
         'bl_producer': bl_producer,
         'dy_producer': dy_producer,
-        'user_producer': UserProducer().run,
         'consumer': consumer
     }
-    if worker_name not in worker_map:
-        raise '不存在...'
+    if worker_name == 'user_producer':
+        worker = UserProducer()
+        thread = ManagedThread(
+            target=worker.run,
+            stop_callback=worker.stop,
+            name=worker_name
+        )
+    else:
+        if worker_name not in worker_map:
+            raise '不存在...'
+        thread = ManagedThread(target=worker_map[worker_name], name=worker_name)
 
-    thread = threading.Thread(target=worker_map[worker_name])
     thread.start()
     return thread
 
 
 if __name__ == '__main__':
-    # bl_producer()
     t = start_thread('bl_producer')
     start_thread('consumer')
     t.join()
-    # time.sleep(10000)

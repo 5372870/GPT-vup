@@ -5,13 +5,14 @@
  @DateTime: 2023/5/13 18:21
  @SoftWare: PyCharm
 """
+import queue
 import threading
 import time
-
 import wave
+
+import keyboard
 import pyaudio
 import speech_recognition as sr
-import keyboard
 
 from src.utils.events import UserEvent
 from src.utils.log import worker_logger
@@ -27,47 +28,61 @@ WAVE_OUTPUT_FILENAME = "../static/speech/{}.wav"
 logger = worker_logger
 
 
-def speech_recognition_task():
+def speech_recognition_task(stop_event=None):
+    if stop_event and stop_event.is_set():
+        return
+
     r = sr.Recognizer()
-
-    # 使用PyAudio录制音频
+    wav_path = WAVE_OUTPUT_FILENAME.format(int(time.time()))
     audio = pyaudio.PyAudio()
-    stream = audio.open(format=FORMAT, channels=CHANNELS,
-                        rate=RATE, input=True,
-                        frames_per_buffer=CHUNK)
-    frames = []
-    print("正在录音...")
-    for i in range(0, int(RATE / CHUNK * RECORD_SECONDS)):
-        data = stream.read(CHUNK)
-        frames.append(data)
-        # if keyboard.is_pressed('ctrl+t'):  # 按下Ctrl+T停止录音
-        #     break
-    print("录音结束")
-
-    stream.stop_stream()
-    stream.close()
-    audio.terminate()
-
-    # 将录制的音频写入Wave文件
-    waveFile = wave.open(WAVE_OUTPUT_FILENAME.format(int(time.time())), 'wb')
-    waveFile.setnchannels(CHANNELS)
-    waveFile.setsampwidth(audio.get_sample_size(FORMAT))
-    waveFile.setframerate(RATE)
-    waveFile.writeframes(b''.join(frames))
-    waveFile.close()
+    stream = None
+    sample_width = audio.get_sample_size(FORMAT)
 
     try:
-        # 使用SpeechRecognition库来将音频转换为文本(非常慢)
-        audio_file = sr.AudioFile(WAVE_OUTPUT_FILENAME.format(int(time.time())))
+        stream = audio.open(
+            format=FORMAT,
+            channels=CHANNELS,
+            rate=RATE,
+            input=True,
+            frames_per_buffer=CHUNK
+        )
+        frames = []
+        print("正在录音...")
+        for _ in range(0, int(RATE / CHUNK * RECORD_SECONDS)):
+            if stop_event and stop_event.is_set():
+                return
+            data = stream.read(CHUNK)
+            frames.append(data)
+        print("录音结束")
+    finally:
+        if stream is not None:
+            stream.stop_stream()
+            stream.close()
+        audio.terminate()
+
+    if stop_event and stop_event.is_set():
+        return
+
+    with wave.open(wav_path, 'wb') as wave_file:
+        wave_file.setnchannels(CHANNELS)
+        wave_file.setsampwidth(sample_width)
+        wave_file.setframerate(RATE)
+        wave_file.writeframes(b''.join(frames))
+
+    try:
+        audio_file = sr.AudioFile(wav_path)
 
         with audio_file as source:
+            if stop_event and stop_event.is_set():
+                return
             audio_data = r.record(source)
             logger.debug('正在请求语音转文字接口recognize_google...')
             text = r.recognize_google(audio_data, language='zh-CN')
+            if stop_event and stop_event.is_set():
+                return
             print('识别到的文字:', text)
             ue = UserEvent(text, '{}')
             ue.is_high_priority = True
-            # ue.action = live2D_actions.index('Anim Shake')
             user_queue.send(ue)
     except sr.UnknownValueError:
         print("无法识别语音")
@@ -76,16 +91,31 @@ def speech_recognition_task():
 
 
 def speech_hotkey_listener(stop_event=None):
-    keyboard.add_hotkey('ctrl+t', speech_recognition_task)
-    if stop_event is None:
-        keyboard.wait()
-    else:
+    trigger_queue = queue.Queue(maxsize=1)
+
+    def on_hotkey():
+        if stop_event and stop_event.is_set():
+            return
+        try:
+            trigger_queue.put_nowait(True)
+        except queue.Full:
+            pass
+
+    hotkey = keyboard.add_hotkey('ctrl+t', on_hotkey)
+    try:
+        if stop_event is None:
+            keyboard.wait()
+            return
         while not stop_event.is_set():
-            time.sleep(0.1)
-        keyboard.unhook_all_hotkeys()
+            try:
+                trigger_queue.get(timeout=0.5)
+            except queue.Empty:
+                continue
+            speech_recognition_task(stop_event=stop_event)
+    finally:
+        keyboard.remove_hotkey(hotkey)
 
 
 if __name__ == '__main__':
     t = threading.Thread(target=speech_hotkey_listener)
     t.start()
-    # speech_hotkey_listener()
